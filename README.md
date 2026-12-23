@@ -13,7 +13,7 @@ All endpoints use `/api` prefix.
 
 - `GET /api/` : starter response
 - `GET /api/health` : health check
-- `POST /api/notifications/kakao/alimtalk` : Sendon 알림톡 전송
+- `POST /api/notifications/kakao/alimtalk` : Sendon 알림톡 전송 (관리자)
 - `GET /api/products` : 상품 목록 조회 (`ids`, `page`, `limit`, `projectId`, `type`, `isActive=true|false|all` 지원)
 - `POST /api/products` : 상품 생성 (관리자)
 - `GET /api/products/:id` : 상품 상세 조회 (`includePrivate=true`는 관리자만)
@@ -47,7 +47,7 @@ All endpoints use `/api` prefix.
 - `GET /api/profiles` : 내 프로필 조회 (`Authorization` 필요)
 - `GET /api/profiles/me` : 내 프로필 조회 (`Authorization` 필요)
 - `PATCH /api/profiles/me` : 내 프로필 수정 (`Authorization` 필요)
-- `GET /api/profiles/:id` : 프로필 조회
+- `GET /api/profiles/:id` : 프로필 조회 (`Authorization` 필요, 본인 또는 관리자)
 - `PATCH /api/profiles/:id` : 프로필 수정 (`Authorization` 필요, 본인만)
 - `GET /api/cart` : 장바구니 조회 (`Authorization` 필요)
 - `POST /api/cart` : 장바구니 상품 추가 (`Authorization` 필요)
@@ -79,6 +79,7 @@ Request example:
 
 ```bash
 curl -X POST http://localhost:3001/api/notifications/kakao/alimtalk \
+  -H 'Authorization: Bearer <관리자 access token>' \
   -H 'Content-Type: application/json' \
   -d '{
     "sendProfileId": "pfid-1234567890",
