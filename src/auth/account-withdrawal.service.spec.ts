@@ -1,4 +1,21 @@
-import { isV2OrderInProgress } from './account-withdrawal.service';
+import {
+  isV2OrderInProgress,
+  isWithdrawalAvailable,
+} from './account-withdrawal.service';
+
+describe('isWithdrawalAvailable', () => {
+  it('is closed before 2026-12-30 00:00 KST', () => {
+    expect(isWithdrawalAvailable(new Date('2026-12-29T23:59:59+09:00'))).toBe(
+      false,
+    );
+  });
+
+  it('opens at 2026-12-30 00:00 KST', () => {
+    expect(isWithdrawalAvailable(new Date('2026-12-30T00:00:00+09:00'))).toBe(
+      true,
+    );
+  });
+});
 
 describe('isV2OrderInProgress', () => {
   const order = (
