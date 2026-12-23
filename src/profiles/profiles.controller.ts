@@ -8,6 +8,7 @@ import {
   Post,
 } from '@nestjs/common';
 import { successResponse } from '../common/api-response';
+import { ApiException } from '../common/errors/api.exception';
 import { AuthSessionService } from '../auth/auth-session.service';
 import { ProfilesService } from './profiles.service';
 
@@ -90,7 +91,25 @@ export class ProfilesController {
   }
 
   @Get(':id')
-  async getProfileById(@Param('id') id: string) {
+  async getProfileById(
+    @Headers('authorization') authorization: string | undefined,
+    @Param('id') id: string,
+  ) {
+    // 본인 또는 관리자만 조회 가능 (다른 회원 개인정보 무단 열람 방지)
+    const user = await this.authSessionService.requireUser(authorization);
+    if (user.id !== id) {
+      const hasAdminAccess = await this.authSessionService.isAdmin({
+        userId: user.id,
+        email: user.email,
+      });
+      if (!hasAdminAccess) {
+        throw new ApiException(
+          '본인 프로필만 조회할 수 있습니다',
+          403,
+          'FORBIDDEN',
+        );
+      }
+    }
     const profile = await this.profilesService.getProfile(id);
     return successResponse(profile);
   }
