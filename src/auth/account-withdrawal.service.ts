@@ -3,6 +3,16 @@ import { ApiException } from '../common/errors/api.exception';
 import { getSupabaseClient } from '../supabase/supabase.client';
 import { AuthSessionService } from './auth-session.service';
 
+/**
+ * 회원 탈퇴는 2026-12-30 개인정보처리방침 시행일(KST 0시)부터 연다.
+ * 처리방침 변경은 시행 7일 전 공지가 필요해서 공지일(12/23) + 7일로 정함.
+ */
+export const WITHDRAWAL_AVAILABLE_FROM = new Date('2026-12-30T00:00:00+09:00');
+
+export function isWithdrawalAvailable(now: Date = new Date()): boolean {
+  return now.getTime() >= WITHDRAWAL_AVAILABLE_FROM.getTime();
+}
+
 const LEGACY_ACTIVE_ORDER_STATUSES = [
   'PENDING',
   'PAID',
@@ -56,6 +66,14 @@ export class AccountWithdrawalService {
    */
   async withdraw(authorizationHeader?: string): Promise<{ withdrawn: true }> {
     const user = await this.authSessionService.requireUser(authorizationHeader);
+
+    if (!isWithdrawalAvailable()) {
+      throw new ApiException(
+        '회원 탈퇴는 2026년 12월 30일부터 이용할 수 있습니다.',
+        403,
+        'WITHDRAWAL_NOT_YET_AVAILABLE',
+      );
+    }
 
     const isAdmin = await this.authSessionService.isAdmin({
       userId: user.id,
