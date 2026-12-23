@@ -4,6 +4,7 @@ import { getSupabaseClient } from '../supabase/supabase.client';
 import { AuthSessionService } from './auth-session.service';
 
 const LEGACY_ACTIVE_ORDER_STATUSES = [
+  'PENDING',
   'PAID',
   'MAKING',
   'READY_TO_SHIP',
@@ -11,7 +12,8 @@ const LEGACY_ACTIVE_ORDER_STATUSES = [
 ] as const;
 
 const V2_CLOSED_FULFILLMENT_STATUSES = ['FULFILLED', 'CANCELED'];
-const V2_CLOSED_PAYMENT_STATUSES = ['REFUNDED', 'CANCELED'];
+const V2_CLOSED_PAYMENT_STATUSES = ['REFUNDED', 'CANCELED', 'FAILED'];
+const V2_ACTIVE_ORDER_STATUSES = ['PENDING', 'CONFIRMED'] as const;
 
 export type V2OrderStatusRow = {
   order_status: string;
@@ -20,11 +22,17 @@ export type V2OrderStatusRow = {
 };
 
 /**
- * 결제는 됐는데 아직 배송·처리가 끝나지 않은 v2 주문인지.
- * 결제 전(PENDING) 주문, 취소·환불·완료된 주문은 탈퇴를 막지 않는다.
+ * 아직 끝나지 않은 v2 주문인지.
+ * 입금 대기(PENDING) 주문과, 결제는 됐는데 배송·처리가 끝나지 않은 주문은 탈퇴를 막는다.
+ * 입금 대기 주문은 손님이 마이페이지에서 직접 취소할 수 있다.
+ * 취소·환불·결제 실패·완료된 주문은 막지 않는다.
  */
 export function isV2OrderInProgress(order: V2OrderStatusRow): boolean {
-  if (order.order_status !== 'CONFIRMED') {
+  if (
+    !(V2_ACTIVE_ORDER_STATUSES as readonly string[]).includes(
+      order.order_status,
+    )
+  ) {
     return false;
   }
   if (V2_CLOSED_FULFILLMENT_STATUSES.includes(order.fulfillment_status)) {
@@ -111,7 +119,7 @@ export class AccountWithdrawalService {
       .from('v2_orders')
       .select('order_status, payment_status, fulfillment_status')
       .eq('profile_id', userId)
-      .eq('order_status', 'CONFIRMED');
+      .in('order_status', [...V2_ACTIVE_ORDER_STATUSES]);
     if (v2Error) {
       throw this.failed();
     }
@@ -122,7 +130,7 @@ export class AccountWithdrawalService {
 
     if (hasInProgress) {
       throw new ApiException(
-        '진행 중인 주문이 있어 탈퇴할 수 없습니다. 배송 완료 또는 취소 후 다시 시도해주세요.',
+        '진행 중인 주문(입금 대기 포함)이 있어 탈퇴할 수 없습니다. 배송 완료 또는 주문 취소 후 다시 시도해주세요.',
         409,
         'WITHDRAWAL_ORDER_IN_PROGRESS',
       );
