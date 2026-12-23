@@ -16,7 +16,13 @@ describe('isV2OrderInProgress', () => {
     ).toBe(true);
   });
 
-  it('allows fulfilled, canceled, refunded and unpaid orders', () => {
+  it('blocks orders waiting for payment', () => {
+    expect(
+      isV2OrderInProgress(order('PENDING', 'PENDING', 'UNFULFILLED')),
+    ).toBe(true);
+  });
+
+  it('allows fulfilled, canceled, refunded and failed orders', () => {
     expect(
       isV2OrderInProgress(order('CONFIRMED', 'CAPTURED', 'FULFILLED')),
     ).toBe(false);
@@ -29,8 +35,8 @@ describe('isV2OrderInProgress', () => {
     expect(
       isV2OrderInProgress(order('COMPLETED', 'CAPTURED', 'FULFILLED')),
     ).toBe(false);
-    expect(
-      isV2OrderInProgress(order('PENDING', 'PENDING', 'UNFULFILLED')),
-    ).toBe(false);
+    expect(isV2OrderInProgress(order('PENDING', 'FAILED', 'UNFULFILLED'))).toBe(
+      false,
+    );
   });
 });
