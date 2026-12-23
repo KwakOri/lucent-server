@@ -140,7 +140,6 @@ interface CheckoutPayload {
   campaignId: string | null;
   couponCode: string | null;
   channel: string | null;
-  requestedShippingAmount: number | null;
   shippingPostcode: string | null;
   shippingRequired: boolean;
 }
@@ -2558,13 +2557,8 @@ export class V2CheckoutService {
       campaignId,
       couponCode: this.normalizeOptionalText(input.coupon_code),
       channel: this.normalizeOptionalText(input.channel),
-      requestedShippingAmount:
-        input.shipping_amount === null || input.shipping_amount === undefined
-          ? null
-          : this.normalizeNonNegativeInteger(
-              input.shipping_amount,
-              'shipping_amount',
-            ),
+      // 요청의 shipping_amount는 쓰지 않는다. 배송비는 아래 정책으로만 정한다
+      // (손님이 0원으로 바꿔 보내던 위변조 차단, 보안 점검 H1).
       shippingPostcode: this.normalizeOptionalPostcode(input.shipping_postcode),
       shippingRequired,
     };
@@ -2640,8 +2634,7 @@ export class V2CheckoutService {
     profileId: string,
     checkoutPayload: CheckoutPayload,
   ): Promise<{ quote: any; shippingAmount: number }> {
-    const requestedShippingAmount = checkoutPayload.requestedShippingAmount;
-    const initialShippingAmount = requestedShippingAmount ?? 0;
+    const initialShippingAmount = 0;
 
     let quote = await this.v2CatalogService.buildPriceQuote({
       lines: checkoutPayload.lines,
@@ -2651,13 +2644,6 @@ export class V2CheckoutService {
       user_id: profileId,
       shipping_amount: initialShippingAmount,
     });
-
-    if (requestedShippingAmount !== null) {
-      return {
-        quote,
-        shippingAmount: requestedShippingAmount,
-      };
-    }
 
     const summary = (quote?.summary || {}) as Record<string, unknown>;
     const subtotalAmount = this.normalizeNonNegativeInteger(
@@ -3652,19 +3638,25 @@ export class V2CheckoutService {
     quoteLine: any,
     bundleConfiguration: BundleConfigurationSnapshot | null,
   ): Promise<string> {
-    const fromLine = this.normalizeOptionalUuid(
-      quoteLine?.bundle_definition_id,
-    );
-    if (fromLine) {
-      return fromLine;
-    }
-    if (bundleConfiguration?.bundle_definition_id) {
-      return bundleConfiguration.bundle_definition_id;
-    }
-
     const bundleProductId =
       lineContext.productId ||
       this.normalizeOptionalUuid(quoteLine?.product_id);
+
+    const fromLine = this.normalizeOptionalUuid(
+      quoteLine?.bundle_definition_id,
+    );
+    const requestedDefinitionId =
+      fromLine || bundleConfiguration?.bundle_definition_id || null;
+    if (requestedDefinitionId) {
+      // 손님이 보낸 묶음 구성 번호는 장바구니 상품의 것일 때만 쓴다
+      // (싼 묶음 값으로 비싼 묶음 구성품을 받던 위변조 차단, 보안 점검 C2).
+      await this.assertBundleDefinitionBelongsToProduct(
+        requestedDefinitionId,
+        bundleProductId,
+      );
+      return requestedDefinitionId;
+    }
+
     if (!bundleProductId) {
       throw new ApiException(
         'bundle product_id를 확인할 수 없습니다',
@@ -3699,6 +3691,41 @@ export class V2CheckoutService {
     }
 
     return activeDefinition.id as string;
+  }
+
+  private async assertBundleDefinitionBelongsToProduct(
+    bundleDefinitionId: string,
+    bundleProductId: string | null,
+  ): Promise<void> {
+    if (!bundleProductId) {
+      throw new ApiException(
+        'bundle product_id를 확인할 수 없습니다',
+        400,
+        'V2_BUNDLE_PRODUCT_NOT_FOUND',
+      );
+    }
+
+    const { data: definition, error } = await this.supabase
+      .from('v2_bundle_definitions')
+      .select('id, bundle_product_id')
+      .eq('id', bundleDefinitionId)
+      .is('deleted_at', null)
+      .maybeSingle();
+
+    if (error) {
+      throw new ApiException(
+        'bundle definition 조회 실패',
+        500,
+        'V2_BUNDLE_DEFINITION_FETCH_FAILED',
+      );
+    }
+    if (!definition || definition.bundle_product_id !== bundleProductId) {
+      throw new ApiException(
+        '묶음 상품 구성 정보가 올바르지 않습니다. 장바구니에서 다시 담아 주세요.',
+        400,
+        'V2_BUNDLE_DEFINITION_PRODUCT_MISMATCH',
+      );
+    }
   }
 
   private async fetchVariantSnapshotsByIds(
