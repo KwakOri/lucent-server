@@ -10,6 +10,7 @@ import {
 } from '@nestjs/common';
 import { Response } from 'express';
 import { successResponse } from '../common/api-response';
+import { AccountWithdrawalService } from './account-withdrawal.service';
 import { AuthService } from './auth.service';
 
 interface SendVerificationBody {
@@ -43,7 +44,10 @@ interface UpdatePasswordBody {
 
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(
+    private readonly authService: AuthService,
+    private readonly accountWithdrawalService: AccountWithdrawalService,
+  ) {}
 
   @Post('send-verification')
   @HttpCode(200)
@@ -119,6 +123,13 @@ export class AuthController {
   async logout(@Headers('authorization') authorization?: string) {
     await this.authService.logout(authorization);
     return successResponse({ message: '로그아웃되었습니다' });
+  }
+
+  @Post('withdraw')
+  @HttpCode(200)
+  async withdraw(@Headers('authorization') authorization?: string) {
+    const result = await this.accountWithdrawalService.withdraw(authorization);
+    return successResponse(result, '회원 탈퇴가 완료되었습니다');
   }
 
   @Post('oauth/profile-sync')
