@@ -8,6 +8,10 @@ import {
 import { Tables } from '../types/database';
 import { AuthMailService } from './auth-mail.service';
 import { AuthSessionService } from './auth-session.service';
+import {
+  decryptSignupPassword,
+  encryptSignupPassword,
+} from './signup-password-cipher';
 
 type EmailVerificationRecord = Tables<'email_verifications'>;
 
@@ -69,7 +73,7 @@ export class AuthService {
         email,
         code,
         token,
-        hashed_password: password,
+        hashed_password: encryptSignupPassword(password),
         purpose: 'signup',
         expires_at: expiresAt,
         attempts: 0,
@@ -244,7 +248,7 @@ export class AuthService {
     }
 
     const userEmail = email || verification.email;
-    const password = verification.hashed_password || '';
+    const password = decryptSignupPassword(verification.hashed_password) || '';
 
     if (!password) {
       throw new ApiException(
