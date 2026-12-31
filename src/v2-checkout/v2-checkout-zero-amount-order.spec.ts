@@ -509,13 +509,19 @@ describe('V2CheckoutService 0원 디지털 주문 자동 결제 확정 (WN-499)'
     expect(result.order).toEqual(
       expect.objectContaining({
         id: orderId,
-        order_status: 'CONFIRMED',
+        order_status: 'COMPLETED',
         payment_status: 'CAPTURED',
-        fulfillment_status: 'UNFULFILLED',
+        fulfillment_status: 'FULFILLED',
         grand_total: 0,
         confirmed_at: expect.any(String),
+        completed_at: expect.any(String),
       }),
     );
+    // 0원 디지털 줄은 권한 발급과 함께 완료된다(WN-509)
+    expect(tables.v2_order_items.map((row) => row.line_status)).toEqual([
+      'FULFILLED',
+      'FULFILLED',
+    ]);
     expect(result.order.items).toHaveLength(2);
     expect(result.order.payments).toHaveLength(1);
 
@@ -598,6 +604,14 @@ describe('V2CheckoutService 0원 디지털 주문 자동 결제 확정 (WN-499)'
       'v2_order_items.select',
       ...grantPerItem,
       ...grantPerItem,
+      // WN-509 0원 디지털 자동 완료: 줄 조회 → 권한 조회 → 줄 완료 → 주문 조회 → 주문 완료 → 번들 부모 줄 → 주문 다시 조회
+      'v2_order_items.select',
+      'v2_digital_entitlements.select',
+      'v2_order_items.update',
+      'v2_orders.select',
+      'v2_orders.update',
+      'v2_order_items.update',
+      'v2_orders.select',
     ]);
   });
 
@@ -625,6 +639,12 @@ describe('V2CheckoutService 0원 디지털 주문 자동 결제 확정 (WN-499)'
     expect(applyPaymentCallback).toHaveBeenCalledTimes(1);
     expect(result.order.payment_status).toBe('CAPTURED');
     expect(tables.v2_digital_entitlements).toHaveLength(2);
+    expect(result.order.order_status).toBe('COMPLETED');
+    expect(tables.v2_order_items.map((row) => row.line_status)).toEqual([
+      'FULFILLED',
+      'FULFILLED',
+      'FULFILLED',
+    ]);
   });
 
   it('같은 멱등 키로 다시 요청하면 기존 주문을 돌려주고 결제 확정·권한 발급을 다시 하지 않는다', async () => {
@@ -650,7 +670,7 @@ describe('V2CheckoutService 0원 디지털 주문 자동 결제 확정 (WN-499)'
     expect(second.order).toEqual(
       expect.objectContaining({
         id: first.order.id,
-        order_status: 'CONFIRMED',
+        order_status: 'COMPLETED',
         payment_status: 'CAPTURED',
       }),
     );
@@ -715,5 +735,136 @@ describe('V2CheckoutService 0원 디지털 주문 자동 결제 확정 (WN-499)'
     expect(warn.mock.calls[0][0]).toContain(`order_id=${order.id}`);
     expect(warn.mock.calls[0][0]).toContain(`order_no=${order.order_no}`);
     expect(warn.mock.calls[0][0]).toContain('v2 payment 생성 실패');
+  });
+  describe('결제 확정 뒤 0원 디지털 줄 자동 완료 (WN-509)', () => {
+    function seedOrder(
+      tables: Record<string, Row[]>,
+      lines: Array<LineSpec & { final_line_total: number }>,
+    ) {
+      const orderId = uuid(30, 1);
+      tables.v2_orders.push({
+        id: orderId,
+        order_no: 'V2-TEST-1',
+        profile_id: PROFILE_ID,
+        sales_channel_id: 'WEB',
+        currency_code: 'KRW',
+        order_status: 'PENDING',
+        payment_status: 'PENDING',
+        fulfillment_status: 'UNFULFILLED',
+        grand_total: lines.reduce(
+          (sum, line) => sum + line.final_line_total,
+          0,
+        ),
+        confirmed_at: null,
+        completed_at: null,
+        metadata: {},
+      });
+      lines.forEach((line, index) => {
+        tables.v2_order_items.push({
+          id: uuid(31, index + 1),
+          order_id: orderId,
+          line_type: line.line_type || 'STANDARD',
+          line_status: line.line_status || 'PENDING',
+          variant_id: null,
+          product_id: null,
+          quantity: 1,
+          fulfillment_type_snapshot: line.fulfillment_type_snapshot,
+          requires_shipping_snapshot: line.requires_shipping_snapshot,
+          final_line_total: line.final_line_total,
+          allocated_unit_amount: null,
+          display_snapshot: {},
+          created_at: nextTimestamp(),
+        });
+      });
+      return orderId;
+    }
+
+    async function capture(
+      lines: Array<LineSpec & { final_line_total: number }>,
+    ) {
+      const tables = emptyTables();
+      const fake = createFakeSupabase({ tables });
+      const { service, warn } = createServices(fake);
+      const orderId = seedOrder(tables, lines);
+      const result = await service.applyPaymentCallback(orderId, {
+        status: 'CAPTURED',
+        provider: 'MANUAL',
+        external_reference: `TEST-${orderId}`,
+      });
+      return { tables, result, warn, order: tables.v2_orders[0] };
+    }
+
+    it('유료 실물과 함께 산 0원 디지털은 디지털 줄만 완료되고 주문은 그대로 진행 중이다', async () => {
+      const { tables, result, warn, order } = await capture([
+        { ...DIGITAL, final_line_total: 0 },
+        { ...PHYSICAL, final_line_total: 15000 },
+      ]);
+
+      expect(tables.v2_order_items.map((row) => row.line_status)).toEqual([
+        'FULFILLED',
+        'PENDING',
+      ]);
+      expect(order.order_status).toBe('CONFIRMED');
+      expect(order.fulfillment_status).toBe('UNFULFILLED');
+      expect(order.completed_at).toBeNull();
+      expect(result.items[0].line_status).toBe('FULFILLED');
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it('유료 디지털 줄은 자동 완료하지 않는다', async () => {
+      const { tables, order } = await capture([
+        { ...DIGITAL, final_line_total: 0 },
+        { ...DIGITAL, final_line_total: 3000 },
+      ]);
+
+      expect(tables.v2_digital_entitlements).toHaveLength(2);
+      expect(tables.v2_order_items.map((row) => row.line_status)).toEqual([
+        'FULFILLED',
+        'PENDING',
+      ]);
+      expect(order.order_status).toBe('CONFIRMED');
+      expect(order.fulfillment_status).toBe('UNFULFILLED');
+    });
+
+    it('입금 확인(AUTHORIZED)만으로는 완료하지 않는다', async () => {
+      const tables = emptyTables();
+      const fake = createFakeSupabase({ tables });
+      const { service } = createServices(fake);
+      const orderId = seedOrder(tables, [{ ...DIGITAL, final_line_total: 0 }]);
+      await service.applyPaymentCallback(orderId, {
+        status: 'AUTHORIZED',
+        external_reference: `TEST-${orderId}`,
+      });
+
+      expect(tables.v2_order_items[0].line_status).toBe('PENDING');
+      expect(tables.v2_orders[0].order_status).not.toBe('COMPLETED');
+    });
+
+    it('완료 처리 쓰기가 실패해도 결제 확정은 유지하고 warn만 남긴다', async () => {
+      const tables = emptyTables();
+      const fake = createFakeSupabase({
+        tables,
+        failWrite: (call, payload) =>
+          call.table === 'v2_order_items' &&
+          call.method === 'update' &&
+          (payload as Row).line_status === 'FULFILLED'
+            ? { message: 'timeout' }
+            : null,
+      });
+      const { service, warn } = createServices(fake);
+      const orderId = seedOrder(tables, [{ ...DIGITAL, final_line_total: 0 }]);
+      const result = await service.applyPaymentCallback(orderId, {
+        status: 'CAPTURED',
+        external_reference: `TEST-${orderId}`,
+      });
+
+      expect(result.payment_status).toBe('CAPTURED');
+      expect(result.order_status).toBe('CONFIRMED');
+      expect(tables.v2_digital_entitlements).toHaveLength(1);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0][0]).toContain(
+        'zero amount digital auto complete skipped',
+      );
+    });
   });
 });
