@@ -1825,7 +1825,7 @@ export class V2CheckoutService {
       );
     }
 
-    const updatedOrder = await this.fetchOrderAggregate(orderId);
+    let updatedOrder = await this.fetchOrderAggregate(orderId);
 
     if (callbackStatus === 'AUTHORIZED' || callbackStatus === 'CAPTURED') {
       await this.ensureDigitalEntitlementsOnPaymentConfirmation({
@@ -1836,6 +1836,13 @@ export class V2CheckoutService {
         callbackStatus,
         externalReference,
       });
+    }
+
+    if (
+      callbackStatus === 'CAPTURED' &&
+      (await this.completeZeroAmountDigitalLines(orderId))
+    ) {
+      updatedOrder = await this.fetchOrderAggregate(orderId);
     }
 
     if (callbackStatus === 'CANCELED' || callbackStatus === 'REFUNDED') {
@@ -1880,6 +1887,145 @@ export class V2CheckoutService {
       this.logger.warn(
         `payment callback entitlement ensure skipped: order_id=${input.orderId}, order_no=${input.orderNo || '-'}, payment_status=${input.callbackStatus}, external_reference=${input.externalReference}, reason=${message}`,
       );
+    }
+  }
+
+  // 결제 확정 뒤 0원 디지털 줄(권한이 GRANTED)은 따로 손대지 않아도 완료(FULFILLED)로 둔다.
+  // 남은 줄이 모두 완료면 주문도 완료(관리자 배송 완료 동기화와 같은 값)로 바꾼다.
+  // 유료 줄이 섞인 주문은 디지털 줄만 완료하고 주문 상태는 그대로 둔다(마이페이지 「배송 중」 오표시 방지).
+  // 실패해도 결제 확정은 그대로 두고 warn만 남긴다. 무언가 바꿨으면 true.
+  private async completeZeroAmountDigitalLines(
+    orderId: string,
+  ): Promise<boolean> {
+    try {
+      const { data: items, error: itemsError } = await this.supabase
+        .from('v2_order_items')
+        .select(
+          'id, line_type, line_status, fulfillment_type_snapshot, requires_shipping_snapshot, final_line_total, allocated_unit_amount',
+        )
+        .eq('order_id', orderId);
+      if (itemsError) {
+        throw new Error('order_item 조회 실패');
+      }
+
+      const activeLines = (items || []).filter((item: any) => {
+        if (this.normalizeOptionalText(item?.line_type) === 'BUNDLE_PARENT') {
+          return false;
+        }
+        const lineStatus = this.normalizeOptionalText(item?.line_status);
+        return lineStatus !== 'CANCELED' && lineStatus !== 'REFUNDED';
+      });
+      const candidates = activeLines.filter((item: any) => {
+        const lineStatus = this.normalizeOptionalText(item?.line_status);
+        return (
+          (lineStatus === 'PENDING' || lineStatus === 'CONFIRMED') &&
+          this.normalizeOptionalText(item?.fulfillment_type_snapshot) ===
+            'DIGITAL' &&
+          item?.requires_shipping_snapshot !== true &&
+          Number(item?.final_line_total) === 0 &&
+          Number(item?.allocated_unit_amount || 0) === 0
+        );
+      });
+      if (candidates.length === 0) {
+        return false;
+      }
+
+      const { data: entitlements, error: entitlementsError } =
+        await this.supabase
+          .from('v2_digital_entitlements')
+          .select('order_item_id, status')
+          .eq('order_id', orderId);
+      if (entitlementsError) {
+        throw new Error('entitlement 조회 실패');
+      }
+      const grantedItemIds = new Set(
+        (entitlements || [])
+          .filter(
+            (row: any) => this.normalizeOptionalText(row?.status) === 'GRANTED',
+          )
+          .map((row: any) => row.order_item_id),
+      );
+      const completedIds = candidates
+        .filter((item: any) => grantedItemIds.has(item.id))
+        .map((item: any) => item.id as string);
+      if (completedIds.length === 0) {
+        return false;
+      }
+
+      const { error: lineUpdateError } = await this.supabase
+        .from('v2_order_items')
+        .update({ line_status: 'FULFILLED' as V2OrderLineStatus })
+        .in('id', completedIds)
+        .in('line_status', ['PENDING', 'CONFIRMED']);
+      if (lineUpdateError) {
+        throw new Error('order_item 완료 처리 실패');
+      }
+
+      const completedIdSet = new Set(completedIds);
+      const allLinesDone = activeLines.every(
+        (item: any) =>
+          completedIdSet.has(item.id) ||
+          this.normalizeOptionalText(item?.line_status) === 'FULFILLED',
+      );
+      if (!allLinesDone) {
+        return true;
+      }
+
+      const { data: currentOrder, error: orderError } = await this.supabase
+        .from('v2_orders')
+        .select(
+          'id, order_status, payment_status, confirmed_at, completed_at, metadata',
+        )
+        .eq('id', orderId)
+        .maybeSingle();
+      if (orderError || !currentOrder?.id) {
+        throw new Error('order 조회 실패');
+      }
+      if (
+        currentOrder.payment_status !== 'CAPTURED' ||
+        currentOrder.order_status !== 'CONFIRMED'
+      ) {
+        return true;
+      }
+
+      const now = new Date().toISOString();
+      const { error: orderUpdateError } = await this.supabase
+        .from('v2_orders')
+        .update({
+          order_status: 'COMPLETED' as V2OrderStatus,
+          fulfillment_status: 'FULFILLED' as V2FulfillmentStatus,
+          confirmed_at: currentOrder.confirmed_at || now,
+          completed_at: currentOrder.completed_at || now,
+          metadata: {
+            ...(currentOrder.metadata || {}),
+            auto_completed: {
+              at: now,
+              source: 'V2_CHECKOUT_ZERO_AMOUNT_DIGITAL_AUTO_COMPLETE',
+            },
+          },
+        })
+        .eq('id', orderId);
+      if (orderUpdateError) {
+        throw new Error('order 완료 처리 실패');
+      }
+
+      const { error: parentUpdateError } = await this.supabase
+        .from('v2_order_items')
+        .update({ line_status: 'FULFILLED' as V2OrderLineStatus })
+        .eq('order_id', orderId)
+        .eq('line_type', 'BUNDLE_PARENT')
+        .in('line_status', ['PENDING', 'CONFIRMED']);
+      if (parentUpdateError) {
+        throw new Error('번들 부모 줄 완료 처리 실패');
+      }
+      return true;
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : '알 수 없는 오류';
+      this.logger.warn(
+        `zero amount digital auto complete skipped: order_id=${orderId}, reason=${message}`,
+      );
+      return false;
     }
   }
 
